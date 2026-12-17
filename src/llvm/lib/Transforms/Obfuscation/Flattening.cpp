@@ -282,29 +282,28 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
   }
   demoteRegisters(f);*/
 
-  srand(seed);
   std::vector<BasicBlock *> origBB;
   for (BasicBlock &basicBlock : *f)
     origBB.push_back(&basicBlock);
   if (origBB.size() <= 1)
     return;
-  unsigned int rand_val = seed;
   Function::iterator tmp = f->begin();
   BasicBlock *oldEntry = &*tmp;
   origBB.erase(origBB.begin());
-  BranchInst *firstBr = NULL;
-  if (isa<BranchInst>(oldEntry->getTerminator()))
-    firstBr = cast<BranchInst>(oldEntry->getTerminator());
-  BasicBlock *firstbb = oldEntry->getTerminator()->getSuccessor(0);
-  if ((firstBr != NULL && firstBr->isConditional()) ||
-      oldEntry->getTerminator()->getNumSuccessors() >
-          2) // Split the first basic block
+  origBB.erase(std::remove_if(origBB.begin(), origBB.end(),
+                              [](BasicBlock *BB) { return BB->isEHPad(); }),
+               origBB.end());
+  if (origBB.empty())
+    return;
+  Instruction *entryTerm = oldEntry->getTerminator();
+  if (entryTerm->getNumSuccessors() == 0)
+    return;
+  BranchInst *firstBr = dyn_cast<BranchInst>(entryTerm);
+  BasicBlock *firstbb = entryTerm->getSuccessor(0);
+  if (!firstBr || firstBr->isConditional()) // Split the first basic block
   {
-    BasicBlock::iterator iter = oldEntry->end();
-    iter--;
-    if (oldEntry->size() > 1)
-      iter--;
-    BasicBlock *splited = oldEntry->splitBasicBlock(iter, Twine("FirstBB"));
+    BasicBlock *splited =
+        oldEntry->splitBasicBlock(entryTerm, Twine("FirstBB"));
     firstbb = splited;
     origBB.insert(origBB.begin(), splited);
   }
@@ -323,7 +322,7 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
   BranchInst::Create(loopBegin, newEntry);
   AllocaInst *switchVar =
       new AllocaInst(Type::getInt32Ty(f->getContext()), 0, Twine("switchVar"),
-                     newEntry->getTerminator()); // Create switch variable
+                     &*newEntry->getFirstInsertionPt()); // Create switch variable
   LoadInst *value =
       new LoadInst(switchVar->getAllocatedType(), switchVar, "cmd", loopBegin);
   SwitchInst *sw = SwitchInst::Create(value, defaultCase, 0, loopBegin);
@@ -345,14 +344,15 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
   ConstantInt *startVal = cast<ConstantInt>(ConstantInt::get(
       sw->getCondition()->getType(), startNum)); // Set the entry value
   new StoreInst(startVal, switchVar, newEntry->getTerminator());
-  errs() << "Put Block Into Switch\n";
   for (std::vector<BasicBlock *>::iterator b = origBB.begin();
        b != origBB.end(); b++) // Handle successors
   {
     BasicBlock *block = *b;
-    if (block->getTerminator()->getNumSuccessors() == 1) {
-      errs() << "This block has 1 successor\n";
-      BasicBlock *succ = block->getTerminator()->getSuccessor(0);
+    BranchInst *oldBr = dyn_cast<BranchInst>(block->getTerminator());
+    if (!oldBr)
+      continue;
+    if (!oldBr->isConditional()) {
+      BasicBlock *succ = oldBr->getSuccessor(0);
       ConstantInt *caseNum = sw->findCaseDest(succ);
       if (caseNum == NULL) {
         unsigned int num = getUniqueNumber(rand_list);
@@ -360,13 +360,12 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
         caseNum = cast<ConstantInt>(
             ConstantInt::get(sw->getCondition()->getType(), num));
       }
-      block->getTerminator()->eraseFromParent();
+      oldBr->eraseFromParent();
       new StoreInst(caseNum, switchVar, block);
       BranchInst::Create(loopEnd, block);
-    } else if (block->getTerminator()->getNumSuccessors() == 2) {
-      errs() << "This block has 2 successors\n";
-      BasicBlock *succTrue = block->getTerminator()->getSuccessor(0);
-      BasicBlock *succFalse = block->getTerminator()->getSuccessor(1);
+    } else {
+      BasicBlock *succTrue = oldBr->getSuccessor(0);
+      BasicBlock *succFalse = oldBr->getSuccessor(1);
       ConstantInt *numTrue = sw->findCaseDest(succTrue);
       ConstantInt *numFalse = sw->findCaseDest(succFalse);
       if (numTrue == NULL) {
@@ -381,26 +380,21 @@ void Flattening::doFlatten(Function *f, int seed, Function *updateFunc) {
         numFalse = cast<ConstantInt>(
             ConstantInt::get(sw->getCondition()->getType(), num));
       }
-      BranchInst *oldBr = cast<BranchInst>(block->getTerminator());
       SelectInst *select =
           SelectInst::Create(oldBr->getCondition(), numTrue, numFalse,
-                             Twine("choice"), block->getTerminator());
-      block->getTerminator()->eraseFromParent();
+                             Twine("choice"), oldBr);
+      oldBr->eraseFromParent();
       new StoreInst(select, switchVar, block);
       BranchInst::Create(loopEnd, block);
-    } else
-      continue;
+    }
   }
   demoteRegisters(f);
 }
 
 PreservedAnalyses Flattening::run(Module &M, ModuleAnalysisManager &AM) {
-  Function *updateFunc = buildUpdateKeyFunc(&M);
   for (Function &f : M) {
-    if (&f == updateFunc)
-      continue;
     if (readAnnotate(f).find("flatten") != std::string::npos) {
-      doFlatten(&f, 0, updateFunc);
+      doFlatten(&f, 0, nullptr);
     }
   }
 
