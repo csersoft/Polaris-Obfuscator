@@ -89,26 +89,39 @@ uint64_t getInverse(uint64_t a, uint64_t m) {
   return d == 1 ? (x + m) % m : 0;
 }
 void demoteRegisters(Function *f) {
+  if (f->empty())
+    return;
+
+  BasicBlock *bbEntry = &f->getEntryBlock();
+
+  // Phase 1: demote all PHINodes first so any newly created reload LoadInsts
+  // that are used across basic blocks will be caught in Phase 2.
   std::vector<PHINode *> tmpPhi;
-  std::vector<Instruction *> tmpReg;
-  BasicBlock *bbEntry = &*f->begin();
-  for (Function::iterator i = f->begin(); i != f->end(); i++) {
-    for (BasicBlock::iterator j = i->begin(); j != i->end(); j++) {
-      if (isa<PHINode>(j)) {
-        PHINode *phi = cast<PHINode>(j);
+  for (BasicBlock &BB : *f) {
+    for (Instruction &I : BB) {
+      if (auto *phi = dyn_cast<PHINode>(&I)) {
         tmpPhi.push_back(phi);
-        continue;
-      }
-      if (!(isa<AllocaInst>(j) && j->getParent() == bbEntry) &&
-          j->isUsedOutsideOfBlock(&*i)) {
-        tmpReg.push_back(&*j);
-        continue;
       }
     }
   }
-  for (unsigned int i = 0; i < tmpReg.size(); i++)
-    DemoteRegToStack(*tmpReg.at(i), f->begin()->getTerminator());
-  for (unsigned int i = 0; i < tmpPhi.size(); i++)
-    DemotePHIToStack(tmpPhi.at(i), f->begin()->getTerminator());
+  for (PHINode *P : tmpPhi)
+    DemotePHIToStack(P, &*bbEntry->getFirstInsertionPt());
+
+  // Phase 2: demote all remaining values used outside their defining block.
+  // Because no PHINodes remain, DemoteRegToStack inserts loads right before
+  // each user (in the same block), so a single pass converges without looping.
+  std::vector<Instruction *> tmpReg;
+  for (BasicBlock &BB : *f) {
+    for (Instruction &I : BB) {
+      if (!I.getType()->isSized())
+        continue;
+      if (!(isa<AllocaInst>(&I) && I.getParent() == bbEntry) &&
+          I.isUsedOutsideOfBlock(&BB)) {
+        tmpReg.push_back(&I);
+      }
+    }
+  }
+  for (Instruction *I : tmpReg)
+    DemoteRegToStack(*I, false, &*bbEntry->getFirstInsertionPt());
 }
 } // namespace polaris
