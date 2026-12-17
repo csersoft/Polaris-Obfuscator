@@ -1,5 +1,6 @@
 #include "llvm/Transforms/Obfuscation/BogusControlFlow2.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Transforms/Obfuscation/Utils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -55,14 +56,56 @@ PreservedAnalyses BogusControlFlow2::run(Function &F,
       origBB.push_back(&BB);
     }
     for (BasicBlock *BB : origBB) {
-      if (BB == &F.getEntryBlock() ||
-          isa<InvokeInst>(BB->getTerminator()) || BB->isEHPad() ||
+      if (isa<InvokeInst>(BB->getTerminator()) || BB->isEHPad() ||
           (getRandomNumber() % 100) <= 20) {
         continue;
       }
-      BasicBlock *headBB = BB;
-      BasicBlock *bodyBB =
-          BB->splitBasicBlock(BB->getFirstNonPHIOrDbgOrLifetime(), "bodyBB");
+      bool HasDynamicAlloca = false;
+      for (Instruction &I : *BB) {
+        if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+          if (!AI->isStaticAlloca()) {
+            HasDynamicAlloca = true;
+            break;
+          }
+        }
+      }
+      if (HasDynamicAlloca) {
+        continue;
+      }
+
+      Instruction *SplitPt = nullptr;
+      if (BB == &F.getEntryBlock()) {
+        // Hoist all static allocas to the top of entry so they stay out of
+        // bodyBB/cloneBB while still allowing entry block logic to be
+        // obfuscated (important for single-BB functions).
+        SmallVector<AllocaInst *, 8> StaticAllocas;
+        for (Instruction &I : *BB) {
+          if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+            StaticAllocas.push_back(AI);
+          }
+        }
+        Instruction *FirstPt = &*BB->getFirstInsertionPt();
+        for (AllocaInst *AI : StaticAllocas) {
+          if (AI != FirstPt) {
+            AI->moveBefore(FirstPt);
+          }
+        }
+        for (Instruction &I : *BB) {
+          if (isa<PHINode>(I) || isa<DbgInfoIntrinsic>(I) ||
+              I.isLifetimeStartOrEnd() || isa<AllocaInst>(I)) {
+            continue;
+          }
+          SplitPt = &I;
+          break;
+        }
+      } else {
+        SplitPt = BB->getFirstNonPHIOrDbgOrLifetime();
+      }
+      if (!SplitPt || SplitPt == BB->getTerminator()) {
+        continue;
+      }
+
+      BasicBlock *bodyBB = BB->splitBasicBlock(SplitPt, "bodyBB");
       BasicBlock *tailBB =
           bodyBB->splitBasicBlock(bodyBB->getTerminator(), "endBB");
       BasicBlock *cloneBB = cloneBasicBlock(bodyBB);
