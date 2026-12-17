@@ -12,24 +12,9 @@ namespace polaris {
 BasicBlock *cloneBasicBlock(BasicBlock *BB) {
   ValueToValueMapTy VMap;
   BasicBlock *cloneBB = CloneBasicBlock(BB, VMap, "cloneBB", BB->getParent());
-  BasicBlock::iterator origI = BB->begin();
   for (Instruction &I : *cloneBB) {
-    for (int i = 0; i < I.getNumOperands(); i++) {
-      Value *V = MapValue(I.getOperand(i), VMap);
-      if (V) {
-        I.setOperand(i, V);
-      }
-    }
-    SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
-    I.getAllMetadata(MDs);
-    for (std::pair<unsigned, MDNode *> pair : MDs) {
-      MDNode *MD = MapMetadata(pair.second, VMap);
-      if (MD) {
-        I.setMetadata(pair.first, MD);
-      }
-    }
-    I.setDebugLoc(origI->getDebugLoc());
-    origI++;
+    RemapInstruction(&I, VMap,
+                     RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
   }
   return cloneBB;
 }
@@ -70,7 +55,8 @@ PreservedAnalyses BogusControlFlow2::run(Function &F,
       origBB.push_back(&BB);
     }
     for (BasicBlock *BB : origBB) {
-      if (isa<InvokeInst>(BB->getTerminator()) || BB->isEHPad() ||
+      if (BB == &F.getEntryBlock() ||
+          isa<InvokeInst>(BB->getTerminator()) || BB->isEHPad() ||
           (getRandomNumber() % 100) <= 20) {
         continue;
       }
